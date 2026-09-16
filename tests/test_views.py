@@ -503,6 +503,155 @@ def test_checkout_view_params_use_test_channel_in_test_mode(env, factory):
 
 
 @pytest.mark.django_db
+def test_checkout_view_naverpay_uses_hub_channel_by_default(env, factory):
+    event, order = env
+    event.testmode = True
+    event.save()
+    payment = make_payment(order)
+    payment.info_data = {**payment.info_data, "method": "EASY_PAY:NAVERPAY"}
+    payment.save(update_fields=["info"])
+
+    view = CheckoutView()
+    view.kwargs = {"order": order.code, "payment": payment.pk, "hash": "unused"}
+    view.order = order
+    view.payment = payment
+
+    req = factory.get("/")
+    req.event = event
+    req.organizer = event.organizer
+
+    resp = view.get(req)
+    params = json.loads(
+        re.search(
+            r'<script id="portone-params" type="application/json">(.*?)</script>',
+            resp.content.decode(),
+            re.DOTALL,
+        ).group(1)
+    )
+
+    # No direct Naver Pay channel configured -> routes through the domestic PG hub channel, with
+    # easyPay.easyPayProvider set and no windowType override (see views.py for why: that override is
+    # silently ignored on this route anyway).
+    assert params["channelKey"] == "channel-key-test"
+    assert params["easyPay"]["easyPayProvider"] == "NAVERPAY"
+    assert "windowType" not in params
+
+
+@pytest.mark.django_db
+def test_checkout_view_naverpay_uses_direct_channel_when_configured(env, factory):
+    event, order = env
+    event.testmode = True
+    event.save()
+    event.settings.set(
+        "payment_portone_naverpay_test_channel_key", "naverpay-channel-test"
+    )
+    payment = make_payment(order)
+    payment.info_data = {**payment.info_data, "method": "EASY_PAY:NAVERPAY"}
+    payment.save(update_fields=["info"])
+
+    view = CheckoutView()
+    view.kwargs = {"order": order.code, "payment": payment.pk, "hash": "unused"}
+    view.order = order
+    view.payment = payment
+
+    req = factory.get("/")
+    req.event = event
+    req.organizer = event.organizer
+
+    resp = view.get(req)
+    params = json.loads(
+        re.search(
+            r'<script id="portone-params" type="application/json">(.*?)</script>',
+            resp.content.decode(),
+            re.DOTALL,
+        ).group(1)
+    )
+
+    # Direct Naver Pay channel configured -> routes through it instead, with the PG-mandated windowType
+    # and no easyPay wrapper (the channel itself is Naver Pay-specific).
+    assert params["channelKey"] == "naverpay-channel-test"
+    assert params["windowType"] == {"pc": "POPUP", "mobile": "REDIRECTION"}
+    assert "easyPay" not in params
+
+
+@pytest.mark.django_db
+def test_checkout_view_naverpay_falls_back_when_only_live_key_set_in_testmode(
+    env, factory
+):
+    # Only the live direct channel key is configured (e.g. a partial rollout), but the event is in test
+    # mode -- naverpay_channel_key() has no live key to give for this mode, so we must fall back to the
+    # hub route instead of sending PortOne an empty channelKey.
+    event, order = env
+    event.testmode = True
+    event.save()
+    event.settings.set(
+        "payment_portone_naverpay_live_channel_key", "naverpay-channel-live"
+    )
+    payment = make_payment(order)
+    payment.info_data = {**payment.info_data, "method": "EASY_PAY:NAVERPAY"}
+    payment.save(update_fields=["info"])
+
+    view = CheckoutView()
+    view.kwargs = {"order": order.code, "payment": payment.pk, "hash": "unused"}
+    view.order = order
+    view.payment = payment
+
+    req = factory.get("/")
+    req.event = event
+    req.organizer = event.organizer
+
+    resp = view.get(req)
+    params = json.loads(
+        re.search(
+            r'<script id="portone-params" type="application/json">(.*?)</script>',
+            resp.content.decode(),
+            re.DOTALL,
+        ).group(1)
+    )
+
+    assert params["channelKey"] == "channel-key-test"
+    assert params["easyPay"]["easyPayProvider"] == "NAVERPAY"
+    assert "windowType" not in params
+
+
+@pytest.mark.django_db
+def test_checkout_view_naverpay_falls_back_when_only_test_key_set_live(env, factory):
+    # Mirror case: only the test direct channel key is configured, but the event is live -- must fall
+    # back to the hub route rather than sending an empty channelKey.
+    event, order = env
+    event.testmode = False
+    event.save()
+    event.settings.set(
+        "payment_portone_naverpay_test_channel_key", "naverpay-channel-test"
+    )
+    payment = make_payment(order)
+    payment.info_data = {**payment.info_data, "method": "EASY_PAY:NAVERPAY"}
+    payment.save(update_fields=["info"])
+
+    view = CheckoutView()
+    view.kwargs = {"order": order.code, "payment": payment.pk, "hash": "unused"}
+    view.order = order
+    view.payment = payment
+
+    req = factory.get("/")
+    req.event = event
+    req.organizer = event.organizer
+
+    resp = view.get(req)
+    params = json.loads(
+        re.search(
+            r'<script id="portone-params" type="application/json">(.*?)</script>',
+            resp.content.decode(),
+            re.DOTALL,
+        ).group(1)
+    )
+
+    assert params["channelKey"] == "channel-key-live"
+    assert params["easyPay"]["easyPayProvider"] == "NAVERPAY"
+    assert "windowType" not in params
+
+
+@pytest.mark.django_db
 def test_checkout_view_paypal_renders_loadpaymentui_params(env, factory):
     event, order = env
     event.testmode = True

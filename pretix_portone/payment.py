@@ -154,6 +154,31 @@ class PortOne(BasePaymentProvider):
                     min_value=Decimal("0.01"),
                 ),
             ),
+            (
+                "naverpay_live_channel_key",
+                forms.CharField(
+                    label=_("Naver Pay (direct) live channel key"),
+                    help_text=_(
+                        "Optional: channel key of a separate, direct Naver Pay channel in your PortOne "
+                        "store (PG: Naver Pay, not your domestic PG). Naver Pay also works without this, "
+                        "routed through your domestic PG's channel above -- but there, its own login step "
+                        "opens a nested popup that browsers may block. A direct channel opens a single "
+                        "top-level popup instead, which is not subject to that block. Leave both Naver Pay "
+                        "fields blank to keep routing it through your domestic PG."
+                    ),
+                    required=False,
+                ),
+            ),
+            (
+                "naverpay_test_channel_key",
+                forms.CharField(
+                    label=_("Naver Pay (direct) test channel key"),
+                    help_text=_(
+                        "Channel key of a separate, direct Naver Pay test channel in your PortOne store."
+                    ),
+                    required=False,
+                ),
+            ),
         ]
         return OrderedDict(fields + list(super().settings_form_fields.items()))
 

@@ -29,6 +29,7 @@ from .utils import (
     channel_key,
     easy_pay_params,
     get_client,
+    naverpay_channel_key,
     parse_method,
     paypal_channel_key,
     paypal_stc_fields,
@@ -301,9 +302,29 @@ class CheckoutView(PortOneOrderView, View):
 
     def _get_default(self, request, method, payment_id, total_amount, currency):
         pay_method, easy_pay_provider = parse_method(method)
+        # Naver Pay routed through a domestic PG hub (e.g. Nice Payments) renders as an iframe, and Naver's
+        # own auth step opens a *nested* popup inside it well after our "Pay now" button click -- browsers
+        # block that as lacking a direct user gesture (confirmed against the real API; an explicit
+        # windowType override is silently ignored on this route, so it can't be fixed from here either). A
+        # *direct* Naver Pay channel instead opens a single top-level popup synchronously within the click,
+        # which is not subject to the same block. Use it when a direct channel key is configured for the
+        # event's *current* mode -- checking live-or-test key existence in the abstract (regardless of
+        # which mode is actually active) would let a partially-configured organizer (e.g. only
+        # naverpay_live_channel_key set) end up with an empty channelKey while still on the direct route.
+        # Falls back to the hub route otherwise, same as when no direct channel is configured at all.
+        direct_naverpay_key = (
+            naverpay_channel_key(self.pprov, request.event)
+            if easy_pay_provider == "NAVERPAY"
+            else ""
+        )
+        use_direct_naverpay = bool(direct_naverpay_key)
         params = {
             "storeId": self.pprov.settings.store_id,
-            "channelKey": channel_key(self.pprov, request.event),
+            "channelKey": (
+                direct_naverpay_key
+                if use_direct_naverpay
+                else channel_key(self.pprov, request.event)
+            ),
             "paymentId": payment_id,
             "orderName": "{} {}".format(request.event.name, self.order.code)[:100],
             "totalAmount": total_amount,
@@ -314,18 +335,16 @@ class CheckoutView(PortOneOrderView, View):
             # the JS Promise instead (which happens for some payment methods/devices by default). This way
             # ReturnView is the single, reliable place we handle the outcome.
             "forceRedirect": True,
-            # windowType is deliberately left unset. Kakao Pay/Toss Payments require IFRAME on PC and error
-            # on POPUP/REDIRECTION. Naver Pay's own docs say PC requires POPUP for *direct* integration, but
-            # we route it through a Nice Payments channel instead -- there, PortOne accepts an explicit
-            # windowType override without erroring, but silently ignores it and renders IFRAME regardless
-            # (confirmed against the real API: requesting REDIRECTION still returned an <iframe>-based
-            # response, not a top-level navigation). So there is no override that actually changes this
-            # method's window on PC; the in-page iframe (and whatever popup Naver's own auth step opens
-            # inside it) is not something this plugin can avoid from the client request alone.
         }
         if self.order.email:
             params["customer"] = {"email": self.order.email}
-        if easy_pay_provider:
+        if use_direct_naverpay:
+            # Required for a direct Naver Pay channel -- PC only accepts POPUP, mobile only REDIRECTION,
+            # anything else errors. easyPay is omitted: the channel itself is Naver Pay-specific, so
+            # easyPayProvider would just be ignored per PortOne's own docs ("PG사 자체가 간편결제사이므로
+            # easyPayProvider는 비워두어도 무방").
+            params["windowType"] = {"pc": "POPUP", "mobile": "REDIRECTION"}
+        elif easy_pay_provider:
             params["easyPay"] = easy_pay_params(easy_pay_provider)
 
         return render(

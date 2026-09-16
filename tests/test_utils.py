@@ -7,6 +7,7 @@ from pretix_portone.utils import (
     easy_pay_params,
     krw_to_usd_minor_units,
     method_choices,
+    naverpay_channel_key,
     parse_method,
     paypal_channel_key,
     paypal_configured,
@@ -97,6 +98,33 @@ def test_paypal_channel_key_selects_by_testmode(env):
     event.testmode = False
     event.save()
     assert paypal_channel_key(prov, event) == "paypal-channel-live"
+
+
+@pytest.mark.django_db
+def test_naverpay_channel_key_selects_by_testmode(env):
+    event, order = env
+    event.settings.set(
+        "payment_portone_naverpay_test_channel_key", "naverpay-channel-test"
+    )
+    event.settings.set(
+        "payment_portone_naverpay_live_channel_key", "naverpay-channel-live"
+    )
+    prov = PortOne(event)
+
+    event.testmode = True
+    event.save()
+    assert naverpay_channel_key(prov, event) == "naverpay-channel-test"
+
+    event.testmode = False
+    event.save()
+    assert naverpay_channel_key(prov, event) == "naverpay-channel-live"
+
+
+@pytest.mark.django_db
+def test_naverpay_channel_key_empty_when_not_configured(env):
+    event, order = env
+    prov = PortOne(event)
+    assert not naverpay_channel_key(prov, event)
 
 
 @pytest.mark.django_db

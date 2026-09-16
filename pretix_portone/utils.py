@@ -67,6 +67,22 @@ def paypal_configured(provider) -> bool:
     )
 
 
+def naverpay_channel_key(provider, event) -> str:
+    """
+    Channel key for a *direct* Naver Pay PortOne channel, distinct from routing NAVERPAY through a
+    domestic PG hub (e.g. Nice Payments). Naver Pay's own auth step opens a nested popup inside the hub's
+    iframe well after our "Pay now" button click, which browsers block as having no direct user gesture --
+    confirmed against the real API. Direct integration opens a single top-level popup instead, synchronously
+    within the click, which should not be subject to the same block. Only relevant if configured; falls back
+    to routing through the hub channel (channel_key()) otherwise.
+    """
+    return (
+        provider.settings.naverpay_live_channel_key
+        if not event.testmode
+        else provider.settings.naverpay_test_channel_key
+    )
+
+
 def method_choices(provider):
     """
     The payment methods this provider instance actually offers, given its current settings. PayPal only
