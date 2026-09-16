@@ -1,0 +1,43 @@
+[project]
+name = "pretix-portone"
+dynamic = ["version"]
+description = "Accept payments via PortOne, a Korean payment gateway aggregator"
+readme = "README.rst"
+license = {text = "Apache"}
+keywords = ["pretix"]
+authors = [
+    {name = "Sungjoon Moon", email = "sumoon@seoulsaram.org"},
+]
+maintainers = [
+    {name = "Sungjoon Moon", email = "sumoon@seoulsaram.org"},
+]
+
+dependencies = [
+    "portone-server-sdk>=0.21.0",
+]
+
+[project.entry-points."pretix.plugin"]
+pretix_portone = "pretix_portone:PretixPluginMeta"
+
+[project.entry-points."distutils.commands"]
+build = "pretix_plugin_build.build:CustomBuild"
+
+[build-system]
+requires = [
+    "setuptools",
+    "pretix-plugin-build",
+]
+
+[project.urls]
+homepage = "https://github.com/OctopusET/pretix-portone"
+repository = "https://github.com/OctopusET/pretix-portone"
+
+[tool.setuptools]
+include-package-data = true
+
+[tool.setuptools.dynamic]
+version = {attr = "pretix_portone.__version__"}
+
+[tool.setuptools.packages.find]
+include = ["pretix*"]
+namespaces = false

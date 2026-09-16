@@ -1,0 +1,5 @@
+[plugin]
+package = "pretix-portone"
+modules = [ "pretix_portone" ]
+marketplace_name = "portone"
+
