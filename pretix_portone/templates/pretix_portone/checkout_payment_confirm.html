@@ -1,9 +1,17 @@
 {% load i18n %}
 
+{% if is_paypal %}
+<p>{% blocktrans trimmed %}
+    After you place your order, you will see a PayPal button to complete your payment. Amounts are converted
+    to US dollars for PayPal -- the amount you pay may differ slightly from the KRW total shown above due to
+    exchange rate rounding.
+{% endblocktrans %}</p>
+{% else %}
 <p>{% blocktrans trimmed %}
     After you place your order, you will be redirected to PortOne to complete your payment. You will then be
     redirected back here automatically.
 {% endblocktrans %}</p>
+{% endif %}
 <dl class="dl-horizontal">
     <dt>{% trans "Payment method" %}</dt>
     <dd>{{ method_label }}</dd>

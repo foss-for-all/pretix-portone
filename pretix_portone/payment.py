@@ -14,7 +14,14 @@ from pretix.base.models import Order, OrderPayment, OrderRefund
 from pretix.base.payment import BasePaymentProvider, PaymentException
 from pretix.multidomain.urlreverse import eventreverse_absolute
 
-from .utils import METHOD_CHOICES, get_client, parse_method
+from .utils import (
+    PAYPAL,
+    get_client,
+    krw_to_usd_minor_units,
+    method_choices,
+    parse_method,
+    paypal_configured,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +49,12 @@ class SecretInput(forms.TextInput):
 class PortOne(BasePaymentProvider):
     identifier = "portone"
     verbose_name = _("PortOne")
-    public_name = _("Card / Easy Pay (Kakao Pay, Naver Pay, Toss Pay)")
+
+    @property
+    def public_name(self):
+        if paypal_configured(self):
+            return _("Card / Easy Pay (Kakao Pay, Naver Pay, Toss Pay) / PayPal")
+        return _("Card / Easy Pay (Kakao Pay, Naver Pay, Toss Pay)")
 
     @property
     def test_mode_message(self):
@@ -105,6 +117,43 @@ class PortOne(BasePaymentProvider):
                     required=not bool(self.settings.webhook_secret),
                 ),
             ),
+            (
+                "paypal_live_channel_key",
+                forms.CharField(
+                    label=_("PayPal live channel key"),
+                    help_text=_(
+                        "Channel key of a separate PayPal channel in your PortOne store, for real PayPal "
+                        "payments. PayPal needs its own channel/contract -- it is not covered by your "
+                        "domestic PG's live channel key above. Leave both PayPal fields blank to not offer "
+                        "PayPal at all."
+                    ),
+                    required=False,
+                ),
+            ),
+            (
+                "paypal_test_channel_key",
+                forms.CharField(
+                    label=_("PayPal test channel key"),
+                    help_text=_(
+                        "Channel key of a separate PayPal test channel in your PortOne store."
+                    ),
+                    required=False,
+                ),
+            ),
+            (
+                "paypal_krw_usd_rate",
+                forms.DecimalField(
+                    label=_("KRW to USD rate"),
+                    help_text=_(
+                        "How many Korean won equal 1 US dollar. PayPal does not settle in KRW, so PayPal "
+                        "payments are converted to USD using this rate before being sent to PortOne. "
+                        "PortOne/PayPal do not convert currency for you -- update this periodically "
+                        "yourself. Required if either PayPal channel key above is set."
+                    ),
+                    required=False,
+                    min_value=Decimal("0.01"),
+                ),
+            ),
         ]
         return OrderedDict(fields + list(super().settings_form_fields.items()))
 
@@ -126,19 +175,29 @@ class PortOne(BasePaymentProvider):
                     "Please configure at least one of the live channel key or the test channel key."
                 )
             )
+        paypal_channel_configured = cleaned_data.get(
+            "payment_portone_paypal_live_channel_key"
+        ) or cleaned_data.get("payment_portone_paypal_test_channel_key")
+        if paypal_channel_configured and not cleaned_data.get(
+            "payment_portone_paypal_krw_usd_rate"
+        ):
+            raise forms.ValidationError(
+                _("Please set a KRW to USD rate -- it is required to offer PayPal.")
+            )
         return cleaned_data
 
     @property
     def payment_form_fields(self):
+        choices = method_choices(self)
         return OrderedDict(
             [
                 (
                     "method",
                     forms.ChoiceField(
                         label=_("Payment method"),
-                        choices=METHOD_CHOICES,
+                        choices=choices,
                         widget=forms.RadioSelect,
-                        initial=METHOD_CHOICES[0][0],
+                        initial=choices[0][0],
                     ),
                 ),
             ]
@@ -156,7 +215,8 @@ class PortOne(BasePaymentProvider):
         ctx = {
             "pay_method": pay_method,
             "easy_pay_provider": easy_pay_provider,
-            "method_label": dict(METHOD_CHOICES).get(method),
+            "is_paypal": method == PAYPAL,
+            "method_label": dict(method_choices(self)).get(method),
         }
         return template.render(ctx)
 
@@ -165,10 +225,29 @@ class PortOne(BasePaymentProvider):
         if not method:
             raise PaymentException(_("Please select a payment method."))
 
+        if method == PAYPAL:
+            rate = self.settings.paypal_krw_usd_rate
+            if not rate:
+                # Settings validation requires this together with a PayPal channel key, so this should
+                # only happen if the organizer removed the rate after a customer already reached checkout.
+                raise PaymentException(
+                    _(
+                        "PayPal is not correctly configured for this event. Please contact the event "
+                        "organizer."
+                    )
+                )
+            expected_amount = krw_to_usd_minor_units(payment.amount, Decimal(rate))
+            expected_currency = "USD"
+        else:
+            expected_amount = int(payment.amount)
+            expected_currency = self.event.currency
+
         payment.info_data = {
             **payment.info_data,
             "method": method,
             "portone_payment_id": payment.full_id,
+            "expected_amount": expected_amount,
+            "expected_currency": expected_currency,
         }
         payment.save(update_fields=["info"])
 

@@ -36,7 +36,9 @@ def amount(total):
     )
 
 
-def paid_payment(payment_id, total, channel_type="LIVE", transaction_id="txn_1"):
+def paid_payment(
+    payment_id, total, channel_type="LIVE", transaction_id="txn_1", currency="KRW"
+):
     return PaidPayment(
         id=payment_id,
         transaction_id=transaction_id,
@@ -49,7 +51,7 @@ def paid_payment(payment_id, total, channel_type="LIVE", transaction_id="txn_1")
         status_changed_at="2026-01-01T00:00:00Z",
         order_name="Test order",
         amount=amount(total),
-        currency="KRW",
+        currency=currency,
         customer=DEFAULT_CUSTOMER,
         origin=DEFAULT_ORIGIN,
         paid_at="2026-01-01T00:00:00Z",

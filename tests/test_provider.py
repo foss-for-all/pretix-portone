@@ -34,6 +34,21 @@ def test_settings_form_clean_requires_a_channel_key(env):
 
 
 @pytest.mark.django_db
+def test_settings_form_clean_requires_rate_when_paypal_channel_configured(env):
+    event, order = env
+    prov = PortOne(event)
+    with pytest.raises(forms.ValidationError):
+        prov.settings_form_clean(
+            {
+                "payment_portone_live_channel_key": "channel-key-live",
+                "payment_portone_test_channel_key": "",
+                "payment_portone_paypal_test_channel_key": "paypal-channel-test",
+                "payment_portone_paypal_krw_usd_rate": "",
+            }
+        )
+
+
+@pytest.mark.django_db
 def test_settings_form_clean_keeps_existing_secret_when_left_blank(env):
     event, order = env
     prov = PortOne(event)
@@ -102,6 +117,37 @@ def test_execute_payment_builds_checkout_url_and_stores_info(env, factory):
     payment.refresh_from_db()
     assert payment.info_data["method"] == "CARD"
     assert payment.info_data["portone_payment_id"] == payment.full_id == "FOOBAR-P-1"
+
+
+@pytest.mark.django_db
+def test_execute_payment_paypal_stores_usd_expected_amount(env, factory):
+    event, order = env
+    event.settings.set("payment_portone_paypal_test_channel_key", "paypal-channel-test")
+    event.settings.set("payment_portone_paypal_krw_usd_rate", "1300")
+    prov = PortOne(event)
+    payment = order.payments.create(provider="portone", amount=order.total)
+    req = factory.post("/")
+    req.session = {"payment_portone_method": "PAYPAL"}
+
+    prov.execute_payment(req, payment)
+
+    payment.refresh_from_db()
+    assert payment.info_data["expected_currency"] == "USD"
+    # order.total is 10000 KRW; at a rate of 1300 that's $7.69 -> 769 cents.
+    assert payment.info_data["expected_amount"] == 769
+
+
+@pytest.mark.django_db
+def test_execute_payment_paypal_without_rate_raises(env, factory):
+    event, order = env
+    event.settings.set("payment_portone_paypal_test_channel_key", "paypal-channel-test")
+    prov = PortOne(event)
+    payment = order.payments.create(provider="portone", amount=order.total)
+    req = factory.post("/")
+    req.session = {"payment_portone_method": "PAYPAL"}
+
+    with pytest.raises(PaymentException):
+        prov.execute_payment(req, payment)
 
 
 @pytest.mark.django_db

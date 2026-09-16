@@ -104,6 +104,82 @@ def test_apply_locked_rejects_channel_mismatch(env):
 
 
 @pytest.mark.django_db
+def test_apply_locked_confirms_paypal_payment_against_usd_expected_amount(env):
+    # Regression test for the currency-aware verification fix: a PayPal payment is charged in USD
+    # cents, not KRW. If we naively compared against int(payment.amount) (the raw KRW total), this would
+    # either always fail or, worse, coincidentally match a different amount and silently confirm the
+    # wrong charge. expected_amount/expected_currency (stored by execute_payment) must be what's compared.
+    event, order = env
+    payment = make_payment(order)
+    payment.info_data = {
+        **payment.info_data,
+        "method": "PAYPAL",
+        "expected_amount": 769,  # order.total (10000 KRW) converted to USD cents at some rate
+        "expected_currency": "USD",
+    }
+    payment.save(update_fields=["info"])
+
+    result = _apply_locked(
+        payment, paid_payment(payment.full_id, 769, currency="USD"), event
+    )
+
+    assert result is True
+    payment.refresh_from_db()
+    assert payment.state == OrderPayment.PAYMENT_STATE_CONFIRMED
+
+
+@pytest.mark.django_db
+def test_apply_locked_rejects_paypal_payment_checked_against_raw_krw_amount(env):
+    # Proves the bug the fix above addresses: if verification were still comparing against the raw KRW
+    # total (int(payment.amount) == 10000) instead of the stored USD-cents expected_amount, a real
+    # PortOne response for the correct USD charge (769 cents) would be wrongly rejected as a mismatch --
+    # or a maliciously/accidentally KRW-denominated 10000 "USD cents" response would wrongly be accepted.
+    # This test locks in that the KRW figure is never the comparison basis once expected_amount is set.
+    event, order = env
+    payment = make_payment(order)
+    payment.info_data = {
+        **payment.info_data,
+        "method": "PAYPAL",
+        "expected_amount": 769,
+        "expected_currency": "USD",
+    }
+    payment.save(update_fields=["info"])
+
+    # A response carrying the raw KRW figure (10000) as if it were the amount, in USD -- this must be
+    # rejected, proving we are not comparing against int(payment.amount) (which would accept it).
+    result = _apply_locked(
+        payment, paid_payment(payment.full_id, int(order.total), currency="USD"), event
+    )
+
+    assert result is False
+    payment.refresh_from_db()
+    assert payment.state == OrderPayment.PAYMENT_STATE_FAILED
+
+
+@pytest.mark.django_db
+def test_apply_locked_rejects_currency_mismatch_even_with_matching_amount(env):
+    # A response with the right minor-units amount but the wrong currency (e.g. KRW 769 instead of USD
+    # 769 cents) must still be rejected -- amount alone is not sufficient.
+    event, order = env
+    payment = make_payment(order)
+    payment.info_data = {
+        **payment.info_data,
+        "method": "PAYPAL",
+        "expected_amount": 769,
+        "expected_currency": "USD",
+    }
+    payment.save(update_fields=["info"])
+
+    result = _apply_locked(
+        payment, paid_payment(payment.full_id, 769, currency="KRW"), event
+    )
+
+    assert result is False
+    payment.refresh_from_db()
+    assert payment.state == OrderPayment.PAYMENT_STATE_FAILED
+
+
+@pytest.mark.django_db
 def test_apply_locked_is_idempotent_when_already_confirmed(env):
     event, order = env
     payment = make_payment(order, state=OrderPayment.PAYMENT_STATE_CONFIRMED)
@@ -424,6 +500,70 @@ def test_checkout_view_params_use_test_channel_in_test_mode(env, factory):
     assert params["totalAmount"] == int(payment.amount)
     assert params["paymentId"] == payment.full_id
     assert params["forceRedirect"] is True
+
+
+@pytest.mark.django_db
+def test_checkout_view_paypal_renders_loadpaymentui_params(env, factory):
+    event, order = env
+    event.testmode = True
+    event.save()
+    event.settings.set("payment_portone_paypal_test_channel_key", "paypal-channel-test")
+    event.settings.set("payment_portone_paypal_krw_usd_rate", "1300")
+    payment = make_payment(order)
+    payment.info_data = {
+        **payment.info_data,
+        "method": "PAYPAL",
+        "expected_amount": 769,
+        "expected_currency": "USD",
+    }
+    payment.save(update_fields=["info"])
+
+    view = CheckoutView()
+    view.kwargs = {"order": order.code, "payment": payment.pk, "hash": "unused"}
+    view.order = order
+    view.payment = payment
+
+    req = factory.get("/")
+    req.event = event
+    req.organizer = event.organizer
+
+    resp = view.get(req)
+
+    assert resp.status_code == 200
+    body = resp.content.decode()
+    match = re.search(
+        r'<script id="portone-params" type="application/json">(.*?)</script>',
+        body,
+        re.DOTALL,
+    )
+    params = json.loads(match.group(1))
+
+    assert params["uiType"] == "PAYPAL_SPB"
+    assert params["channelKey"] == "paypal-channel-test"
+    assert params["totalAmount"] == 769
+    assert params["currency"] == "USD"
+    # PayPal never takes payMethod/forceRedirect -- omitting payMethod is required per PortOne's docs,
+    # and forceRedirect belongs only to the requestPayment()/redirect-mode flow, not loadPaymentUI().
+    assert "payMethod" not in params
+    assert "forceRedirect" not in params
+    assert params["bypass"]["paypal_v2"]["additional_data"]
+
+    # checkout_paypal.js reads these directly by element id (portone-return-url's data-url attribute,
+    # portone-messages' JSON) -- not exercised at all by the portone-params assertions above.
+    return_url_match = re.search(r'id="portone-return-url" data-url="([^"]*)"', body)
+    return_url = return_url_match.group(1)
+    assert "/portone/return/" in return_url
+    assert order.code in return_url
+    assert str(payment.pk) in return_url
+
+    messages_match = re.search(
+        r'<script id="portone-messages" type="application/json">(.*?)</script>',
+        body,
+        re.DOTALL,
+    )
+    messages_ctx = json.loads(messages_match.group(1))
+    assert messages_ctx["sdkLoadError"]
+    assert messages_ctx["paymentError"]
 
 
 @pytest.mark.django_db

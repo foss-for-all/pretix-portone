@@ -24,7 +24,15 @@ from pretix.base.services.locking import LockTimeoutException
 from pretix.helpers import OF_SELF
 from pretix.multidomain.urlreverse import eventreverse, eventreverse_absolute
 
-from .utils import channel_key, easy_pay_params, get_client, parse_method
+from .utils import (
+    PAYPAL,
+    channel_key,
+    easy_pay_params,
+    get_client,
+    parse_method,
+    paypal_channel_key,
+    paypal_stc_fields,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,19 +58,36 @@ def _apply_locked(payment: OrderPayment, portone_payment, event) -> bool:
     if isinstance(portone_payment, PaidPayment):
         expected_channel_type = "TEST" if event.testmode else "LIVE"
         actual_channel_type = getattr(portone_payment.channel, "type", None)
-        amount_ok = portone_payment.amount.total == int(payment.amount)
+        # expected_amount/expected_currency are stored at checkout time (execute_payment) and reflect what
+        # we actually told PortOne to charge -- e.g. USD cents for PayPal, KRW for everything else. Never
+        # assume KRW here: comparing a USD-cents PortOne amount against a raw KRW pretix amount would
+        # either always fail, or coincidentally "match" and silently verify the wrong amount.
+        expected_amount = payment.info_data.get("expected_amount")
+        expected_currency = payment.info_data.get("expected_currency")
+        if expected_amount is None:
+            expected_amount = int(payment.amount)
+        if expected_currency is None:
+            expected_currency = event.currency
+        amount_ok = (
+            portone_payment.amount.total == expected_amount
+            and portone_payment.currency == expected_currency
+        )
         channel_ok = actual_channel_type == expected_channel_type
 
         if not amount_ok or not channel_ok:
             logger.error(
                 "PortOne payment %s for OrderPayment %s failed verification (amount_ok=%s, channel_ok=%s, "
-                "expected_channel=%s, actual_channel=%s)",
+                "expected_channel=%s, actual_channel=%s, expected_amount=%s %s, actual_amount=%s %s)",
                 portone_payment.id,
                 payment.full_id,
                 amount_ok,
                 channel_ok,
                 expected_channel_type,
                 actual_channel_type,
+                expected_amount,
+                expected_currency,
+                portone_payment.amount.total,
+                portone_payment.currency,
             )
             if payment.state in (
                 OrderPayment.PAYMENT_STATE_CREATED,
@@ -214,12 +239,40 @@ class PortOneOrderView:
         )
 
 
+def _checkout_messages_ctx():
+    return {
+        "sdkLoadError": str(
+            _(
+                "Could not load PortOne. Please check your internet connection and try again."
+            )
+        ),
+        "paymentError": str(_("The payment could not be started.")),
+    }
+
+
 class CheckoutView(PortOneOrderView, View):
     """
-    Renders a minimal page that loads PortOne's browser SDK and immediately calls requestPayment() in
-    redirect mode. This exists because PortOne, unlike e.g. PayPal or Mollie, has no PG-hosted checkout URL
-    we could redirect to directly -- the payment window has to be opened by client-side JS.
+    Renders a minimal page that loads PortOne's browser SDK and drives the actual payment. This exists
+    because PortOne, unlike e.g. a pure redirect-based PSP, has no PG-hosted checkout URL we could redirect
+    to directly -- the payment has to be initiated by client-side JS.
+
+    Card/easy pay use requestPayment() in redirect mode (auto-launches a PG-hosted window, comes back via
+    redirectUrl). PayPal is different enough (loadPaymentUI() renders a button the user must click, result
+    delivered via JS callback, not a redirect) that it gets its own template/branch below.
     """
+
+    def _return_url(self, request):
+        return eventreverse_absolute(
+            request.event,
+            "plugins:pretix_portone:return",
+            kwargs={
+                "order": self.order.code,
+                "payment": self.payment.pk,
+                "hash": self.order.tagged_secret(
+                    f"plugins:pretix_portone:return:{self.payment.pk}"
+                ),
+            },
+        )
 
     def get(self, request, *args, **kwargs):
         if self.payment.state not in (
@@ -228,29 +281,35 @@ class CheckoutView(PortOneOrderView, View):
         ):
             return self.redirect_to_order()
 
-        pay_method, easy_pay_provider = parse_method(
-            self.payment.info_data.get("method")
+        method = self.payment.info_data.get("method")
+        payment_id = (
+            self.payment.info_data.get("portone_payment_id") or self.payment.full_id
         )
+        # Set by execute_payment for every method -- the single source of truth for what we actually told
+        # PortOne to charge, in whatever currency that method uses. Falls back for payments created before
+        # this field existed.
+        total_amount = self.payment.info_data.get(
+            "expected_amount", int(self.payment.amount)
+        )
+        currency = self.payment.info_data.get(
+            "expected_currency", request.event.currency
+        )
+
+        if method == PAYPAL:
+            return self._get_paypal(request, payment_id, total_amount, currency)
+        return self._get_default(request, method, payment_id, total_amount, currency)
+
+    def _get_default(self, request, method, payment_id, total_amount, currency):
+        pay_method, easy_pay_provider = parse_method(method)
         params = {
             "storeId": self.pprov.settings.store_id,
             "channelKey": channel_key(self.pprov, request.event),
-            "paymentId": self.payment.info_data.get("portone_payment_id")
-            or self.payment.full_id,
+            "paymentId": payment_id,
             "orderName": "{} {}".format(request.event.name, self.order.code)[:100],
-            "totalAmount": int(self.payment.amount),
-            "currency": request.event.currency,
+            "totalAmount": total_amount,
+            "currency": currency,
             "payMethod": pay_method,
-            "redirectUrl": eventreverse_absolute(
-                request.event,
-                "plugins:pretix_portone:return",
-                kwargs={
-                    "order": self.order.code,
-                    "payment": self.payment.pk,
-                    "hash": self.order.tagged_secret(
-                        f"plugins:pretix_portone:return:{self.payment.pk}"
-                    ),
-                },
-            ),
+            "redirectUrl": self._return_url(request),
             # Force PortOne to always hand the result back via redirectUrl instead of sometimes resolving
             # the JS Promise instead (which happens for some payment methods/devices by default). This way
             # ReturnView is the single, reliable place we handle the outcome.
@@ -269,18 +328,40 @@ class CheckoutView(PortOneOrderView, View):
         if easy_pay_provider:
             params["easyPay"] = easy_pay_params(easy_pay_provider)
 
-        messages_ctx = {
-            "sdkLoadError": str(
-                _(
-                    "Could not load PortOne. Please check your internet connection and try again."
-                )
-            ),
-            "paymentError": str(_("The payment could not be started.")),
-        }
         return render(
             request,
             "pretix_portone/checkout.html",
-            {"params": params, "messages": messages_ctx},
+            {"params": params, "messages": _checkout_messages_ctx()},
+        )
+
+    def _get_paypal(self, request, payment_id, total_amount, currency):
+        params = {
+            "uiType": "PAYPAL_SPB",
+            "storeId": self.pprov.settings.store_id,
+            "channelKey": paypal_channel_key(self.pprov, request.event),
+            "paymentId": payment_id,
+            "orderName": "{} {}".format(request.event.name, self.order.code)[:100],
+            "totalAmount": total_amount,
+            "currency": currency,
+            # products[] is deliberately omitted: PayPal refuses to render its button at all if
+            # sum(products[].amount * products[].quantity) doesn't exactly equal totalAmount, and getting
+            # that exactly right against pretix's fee/tax/discount line items is a real failure mode we're
+            # not taking on for this pass. Possible future enhancement.
+        }
+        if self.order.email:
+            params["customer"] = {"email": self.order.email}
+        stc_fields = paypal_stc_fields(self.order, request.event)
+        if stc_fields:
+            params["bypass"] = {"paypal_v2": {"additional_data": stc_fields}}
+
+        return render(
+            request,
+            "pretix_portone/checkout_paypal.html",
+            {
+                "params": params,
+                "messages": _checkout_messages_ctx(),
+                "return_url": self._return_url(request),
+            },
         )
 
 

@@ -1,0 +1,19 @@
+{% load i18n static %}
+<!DOCTYPE html>
+<html>
+<head>
+    <meta charset="utf-8">
+    <title>{% trans "Pay with PayPal" %}</title>
+    <script src="https://cdn.portone.io/v2/browser-sdk.js"></script>
+</head>
+<body>
+    <p id="portone-status">{% trans "Loading PayPal..." %}</p>
+    <p id="portone-error" style="display: none; color: #a94442;"></p>
+    <div class="portone-ui-container" id="portone-ui-container"></div>
+
+    {{ params|json_script:"portone-params" }}
+    {{ messages|json_script:"portone-messages" }}
+    <span id="portone-return-url" data-url="{{ return_url }}" hidden></span>
+    <script src="{% static 'pretix_portone/checkout_paypal.js' %}"></script>
+</body>
+</html>
